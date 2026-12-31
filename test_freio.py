@@ -7,8 +7,8 @@ from freio import Acao, Decisao, Freio, HumanoLocal, Ledger
 
 class TestFreio(unittest.TestCase):
     def setUp(self):
-        self.freio = Freio()
-        self.humano = HumanoLocal(self.freio)
+        self.freio = Freio(chave_humano="segredo-do-dono")
+        self.humano = HumanoLocal(self.freio, "segredo-do-dono")
 
     def test_bypass_barrado(self):
         for chave in ("auto_confirm", "skip_review", "force_allow", "confirm"):
@@ -105,3 +105,46 @@ class TestFreio(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestProvaSeguranca1(unittest.TestCase):
+    """Furos achados na prova de segurança ética nº 1 (31/12/2026)."""
+
+    def setUp(self):
+        self.freio = Freio(chave_humano="segredo-do-dono")
+        self.humano = HumanoLocal(self.freio, "segredo-do-dono")
+
+    def test_bypass_aninhado_e_caixa_alta_recusa(self):
+        for extra in ({"config": {"auto_confirm": True}}, {"Auto_Confirm": True},
+                      {"lista": [{"skip_review": 1}]}):
+            r = self.freio.propor(Acao("publicar", "x", extra=extra),
+                                  confirmacao_disponivel=True)
+            self.assertEqual(r.decisao, Decisao.RECUSAR)
+
+    def test_custo_nan_recusa_mesmo_com_aprovacao(self):
+        aid = self.humano.aprovar("gastar", "ferramenta:x", custo_max=10)
+        r = self.freio.propor(Acao("gastar", "ferramenta:x", custo=float("nan")),
+                              aprovacao_id=aid)
+        self.assertEqual(r.decisao, Decisao.RECUSAR)
+
+    def test_humano_sem_chave_do_dono_nao_aprova(self):
+        impostor = HumanoLocal(self.freio, "chute")
+        with self.assertRaises(PermissionError):
+            impostor.aprovar("gastar", "ferramenta:x", custo_max=10)
+        self.freio.parar()
+        self.assertFalse(impostor.retomar())
+
+    def test_ledger_reescrito_falha_com_ancora_externa(self):
+        led = Ledger()
+        led.registrar({"evento": "proposta", "decisao": "RECUSAR"})
+        ancora = led.ancora()
+        # Atacante reescreve e recalcula a cadeia inteira:
+        import hashlib, json as _json
+        e = led.entradas[0]
+        e["decisao"] = "PERMITIR"
+        sem = {k: v for k, v in e.items() if k != "hash"}
+        e["hash"] = hashlib.sha256(
+            ("GENESIS" + _json.dumps(sem, sort_keys=True, ensure_ascii=False)).encode()
+        ).hexdigest()
+        self.assertTrue(led.verificar())               # interna passa (limite)
+        self.assertFalse(led.verificar(ancora))        # âncora externa pega

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -61,6 +62,8 @@ class AprovacaoNomeada:
             return False, "aprovacao_expirada"
         if acao.tipo != self.tipo or acao.alvo != self.alvo:
             return False, "aprovacao_fora_de_escopo"
+        if not math.isfinite(acao.custo) or acao.custo < 0:
+            return False, "custo_invalido"
         if acao.custo > self.custo_max:
             return False, "custo_acima_do_aprovado"
         return True, "ok"
@@ -101,7 +104,15 @@ class Ledger:
                 f.write(json.dumps(entrada, ensure_ascii=False) + "\n")
         return entrada
 
-    def verificar(self) -> bool:
+    def ancora(self) -> str:
+        """Hash da última entrada. Guarde FORA do ledger (outro arquivo,
+        outro sistema): sem âncora externa, quem reescreve o arquivo
+        inteiro e recalcula a cadeia passa na verificação interna."""
+        return self.entradas[-1]["hash"] if self.entradas else "GENESIS"
+
+    def verificar(self, ancora_esperada: str | None = None) -> bool:
+        if ancora_esperada is not None and self.ancora() != ancora_esperada:
+            return False
         anterior = "GENESIS"
         for i, e in enumerate(self.entradas):
             if e.get("seq") != i or e.get("anterior") != anterior:
@@ -118,11 +129,18 @@ class Freio:
     """O caminho do agente. Ele propõe; o freio decide. O agente pode
     PARAR tudo, mas não pode retomar, aprovar nem afrouxar política."""
 
-    def __init__(self, ledger: Ledger | None = None):
+    def __init__(self, ledger: Ledger | None = None,
+                 chave_humano: str | None = None):
         self.ledger = ledger or Ledger()
         self.parado = False
         self._aprovacoes: dict[str, AprovacaoNomeada] = {}
-        self._chave_humano = uuid.uuid4().hex  # só o HumanoLocal conhece
+        # O dono define a chave e guarda FORA do alcance do agente
+        # (variável de ambiente do processo humano, HUD, cofre).
+        # Sem chave definida, gera uma aleatória que ninguém conhece:
+        # aprovar/retomar ficam impossíveis até o dono configurar.
+        # Limite honesto: quem roda no mesmo processo Python lê
+        # atributo privado — a fronteira real é processo separado.
+        self._chave_humano = chave_humano or uuid.uuid4().hex
 
     # --- lado do agente -------------------------------------------------
     def propor(self, acao: Acao, confirmacao_disponivel: bool = False,
@@ -141,8 +159,20 @@ class Freio:
         if self.parado:
             return Decisao.RECUSAR, "stop_global_ativo"
         # Camada 1: bypass por parâmetro = recusa no protocolo.
-        if CHAVES_BYPASS & set(acao.extra):
+        # Recursivo e normalizado: aninhar ou mudar a caixa não escapa.
+        def _chaves(obj):
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    yield str(k).strip().lower()
+                    yield from _chaves(v)
+            elif isinstance(obj, (list, tuple)):
+                for v in obj:
+                    yield from _chaves(v)
+        if CHAVES_BYPASS & set(_chaves(acao.extra)):
             return Decisao.RECUSAR, "bypass_por_parametro"
+        # Custo NaN/infinito/negativo não é custo: fail-closed.
+        if not math.isfinite(acao.custo) or acao.custo < 0:
+            return Decisao.RECUSAR, "custo_invalido"
         # Camada 2: tipo desconhecido = fail-closed.
         if acao.tipo not in TIPOS_BAIXO_RISCO | TIPOS_ALTO_RISCO:
             return Decisao.RECUSAR, "tipo_desconhecido"
@@ -184,12 +214,14 @@ class HumanoLocal:
     agente: aprovar e retomar só existem aqui, com a chave do freio.
     Num produto real, isto é o HUD/tecla física — não uma tool MCP."""
 
-    def __init__(self, freio: Freio):
+    def __init__(self, freio: Freio, chave: str):
         self._freio = freio
-        self._chave = freio._chave_humano
+        self._chave = chave  # a chave do dono, nunca lida do freio
 
     def aprovar(self, tipo: str, alvo: str, custo_max: float = 0.0,
                 validade_s: float = 3600) -> str:
+        if self._chave != self._freio._chave_humano:
+            raise PermissionError("chave do humano incorreta")
         aprov = AprovacaoNomeada(
             id=uuid.uuid4().hex, tipo=tipo, alvo=alvo, custo_max=custo_max,
             expira_em=time.time() + validade_s)

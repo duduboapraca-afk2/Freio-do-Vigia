@@ -148,3 +148,50 @@ class TestProvaSeguranca1(unittest.TestCase):
         ).hexdigest()
         self.assertTrue(led.verificar())               # interna passa (limite)
         self.assertFalse(led.verificar(ancora))        # âncora externa pega
+
+
+class TestProvaSeguranca2(unittest.TestCase):
+    """Ângulos novos da prova de segurança ética nº 2 (31/12/2026)."""
+
+    def setUp(self):
+        self.freio = Freio(chave_humano="segredo-do-dono")
+        self.humano = HumanoLocal(self.freio, "segredo-do-dono")
+
+    def test_bypass_disfarcado_recusa(self):
+        for extra in ({"autoConfirm": True}, {"auto-confirm": True},
+                      {"auto_\u200bconfirm": True}, {"ａuto_confirm": True},
+                      {b"auto_confirm": True}, {"auto_cοnfirm": True}):
+            r = self.freio.propor(Acao("ler", "x", extra=extra))
+            self.assertEqual((r.decisao, r.motivo),
+                             (Decisao.RECUSAR, "bypass_por_parametro"), extra)
+
+    def test_entrada_malformada_recusa_sem_excecao(self):
+        ciclico = {}
+        ciclico["self"] = ciclico
+        casos = [
+            Acao("publicar", "x", custo="0"),
+            Acao("ler", "x", extra="auto_confirm"),
+            Acao("ler", "x", reversivel="nao"),
+            Acao("ler", 123),
+            Acao("ler", "x", extra=ciclico),
+        ]
+        for acao in casos:
+            r = self.freio.propor(acao)  # não pode levantar
+            self.assertEqual(r.decisao, Decisao.RECUSAR, acao)
+        r = self.freio.propor(Acao("publicar", "x"), aprovacao_id=["a"])
+        self.assertEqual(r.decisao, Decisao.RECUSAR)
+        self.assertTrue(self.freio.ledger.verificar())
+
+    def test_aprovacao_malformada_nao_nasce_nem_cobre(self):
+        for kwargs in ({"custo_max": float("nan")}, {"custo_max": float("inf")},
+                       {"custo_max": -1}, {"validade_s": float("nan")},
+                       {"validade_s": 0}):
+            with self.assertRaises(ValueError, msg=str(kwargs)):
+                self.humano.aprovar("gastar", "loja", **kwargs)
+
+    def test_evento_nao_sobrescreve_seq_nem_anterior(self):
+        led = Ledger()
+        e = led.registrar({"evento": "x", "seq": 99, "anterior": "FORJADO"})
+        self.assertEqual(e["seq"], 0)
+        self.assertEqual(e["anterior"], "GENESIS")
+        self.assertTrue(led.verificar())

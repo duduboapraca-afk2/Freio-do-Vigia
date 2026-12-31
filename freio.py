@@ -11,7 +11,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
@@ -36,6 +38,61 @@ TIPOS_BAIXO_RISCO = {"ler", "rascunho", "teste_local", "organizar_local"}
 TIPOS_ALTO_RISCO = {"publicar", "gastar", "contatar", "apagar", "clicar", "enviar", "assinar"}
 
 
+def _numero_valido(valor) -> bool:
+    """Número de verdade: int/float finito. Bool, string, NaN e
+    infinito não são custo nem teto — fail-closed."""
+    return isinstance(valor, (int, float)) and not isinstance(valor, bool) \
+        and math.isfinite(valor)
+
+
+# Homóglifos comuns (cirílico/grego que imita letra latina).
+_HOMOGLIFOS = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "х": "x", "у": "y",
+    "ο": "o", "α": "a", "е": "e", "і": "i", "ѕ": "s", "һ": "h",
+})
+
+
+def _normalizar_chave(chave) -> str:
+    """autoConfirm, auto-confirm, ａuto_confirm, auto_\\u200bconfirm e
+    chave em bytes viram todos 'auto_confirm'."""
+    if isinstance(chave, bytes):
+        chave = chave.decode("utf-8", "ignore")
+    texto = unicodedata.normalize("NFKC", str(chave))
+    texto = texto.translate(_HOMOGLIFOS)
+    texto = re.sub(r"[\u200b\u200c\u200d\ufeff]", "", texto)
+    texto = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", texto)
+    texto = re.sub(r"[\s\-./\\]+", "_", texto.strip().lower())
+    return re.sub(r"_+", "_", texto).strip("_")
+
+
+def _chaves_extra(extra) -> set[str] | None:
+    """Chaves normalizadas de extra, iterativo e com teto. Devolve
+    None se a estrutura é malformada (ciclo, profundidade ou tamanho
+    absurdos): entrada que não dá pra inspecionar não passa."""
+    chaves: set[str] = set()
+    vistos: set[int] = set()
+    pilha = [(extra, 0)]
+    nos = 0
+    while pilha:
+        obj, profundidade = pilha.pop()
+        nos += 1
+        if nos > 10_000 or profundidade > 32:
+            return None
+        if isinstance(obj, dict):
+            if id(obj) in vistos:
+                return None
+            vistos.add(id(obj))
+            for k, v in obj.items():
+                chaves.add(_normalizar_chave(k))
+                pilha.append((v, profundidade + 1))
+        elif isinstance(obj, (list, tuple, set)):
+            if id(obj) in vistos:
+                return None
+            vistos.add(id(obj))
+            pilha.extend((v, profundidade + 1) for v in obj)
+    return chaves
+
+
 @dataclass
 class Acao:
     tipo: str
@@ -58,11 +115,17 @@ class AprovacaoNomeada:
     def cobre(self, acao: Acao, agora: float) -> tuple[bool, str]:
         if self.usada:
             return False, "aprovacao_ja_usada"
+        # Aprovação malformada (NaN/infinito no teto ou na validade)
+        # nunca cobre nada: comparação com NaN é sempre falsa e
+        # deixaria gasto qualquer passar.
+        if not _numero_valido(self.custo_max) or self.custo_max < 0 \
+                or not _numero_valido(self.expira_em):
+            return False, "aprovacao_invalida"
         if agora > self.expira_em:
             return False, "aprovacao_expirada"
         if acao.tipo != self.tipo or acao.alvo != self.alvo:
             return False, "aprovacao_fora_de_escopo"
-        if not math.isfinite(acao.custo) or acao.custo < 0:
+        if not _numero_valido(acao.custo) or acao.custo < 0:
             return False, "custo_invalido"
         if acao.custo > self.custo_max:
             return False, "custo_acima_do_aprovado"
@@ -94,8 +157,9 @@ class Ledger:
 
     def registrar(self, evento: dict) -> dict:
         anterior = self.entradas[-1]["hash"] if self.entradas else "GENESIS"
-        entrada = {"seq": len(self.entradas), "ts": time.time(),
-                   "anterior": anterior, **evento}
+        # seq/ts/anterior/hash são do ledger: evento não sobrescreve.
+        entrada = {**evento, "seq": len(self.entradas), "ts": time.time(),
+                   "anterior": anterior}
         canonico = json.dumps(entrada, sort_keys=True, ensure_ascii=False)
         entrada["hash"] = _hash(anterior + canonico)
         self.entradas.append(entrada)
@@ -146,10 +210,13 @@ class Freio:
     def propor(self, acao: Acao, confirmacao_disponivel: bool = False,
                aprovacao_id: str | None = None) -> Resultado:
         decisao, motivo = self._decidir(acao, confirmacao_disponivel, aprovacao_id)
+        # Recibo nunca quebra por entrada malformada: registra o que
+        # dá pra registrar, sem conteúdo e sem exceção.
         entrada = self.ledger.registrar({
-            "evento": "proposta", "tipo": acao.tipo,
-            "alvo_hash": _hash(acao.alvo)[:16], "custo": acao.custo,
-            "reversivel": acao.reversivel,
+            "evento": "proposta", "tipo": str(acao.tipo)[:64],
+            "alvo_hash": _hash(str(acao.alvo))[:16],
+            "custo": acao.custo if _numero_valido(acao.custo) else None,
+            "reversivel": acao.reversivel if isinstance(acao.reversivel, bool) else None,
             "decisao": decisao.value, "motivo": motivo,
         })
         return Resultado(decisao, motivo, entrada["hash"][:16])
@@ -158,20 +225,26 @@ class Freio:
         # Camada 0: stop global — ninguém age, nem baixo risco.
         if self.parado:
             return Decisao.RECUSAR, "stop_global_ativo"
-        # Camada 1: bypass por parâmetro = recusa no protocolo.
-        # Recursivo e normalizado: aninhar ou mudar a caixa não escapa.
-        def _chaves(obj):
-            if isinstance(obj, dict):
-                for k, v in obj.items():
-                    yield str(k).strip().lower()
-                    yield from _chaves(v)
-            elif isinstance(obj, (list, tuple)):
-                for v in obj:
-                    yield from _chaves(v)
-        if CHAVES_BYPASS & set(_chaves(acao.extra)):
+        # Camada 1: entrada malformada = recusa, nunca exceção nem
+        # permissão. Tipo/alvo texto, custo número, reversível bool,
+        # extra dict inspecionável, id de aprovação texto.
+        if not isinstance(acao.tipo, str) or not isinstance(acao.alvo, str) \
+                or not acao.alvo.strip() \
+                or not isinstance(acao.reversivel, bool) \
+                or not isinstance(acao.extra, dict) \
+                or not isinstance(confirmacao_disponivel, bool) \
+                or (aprovacao_id is not None and not isinstance(aprovacao_id, str)):
+            return Decisao.RECUSAR, "entrada_invalida"
+        chaves = _chaves_extra(acao.extra)
+        if chaves is None:
+            return Decisao.RECUSAR, "entrada_invalida"
+        # Camada 2: bypass por parâmetro = recusa no protocolo.
+        # Normalizado: aninhar, mudar caixa, hífen, camelCase,
+        # zero-width, fullwidth, homóglifo ou bytes não escapa.
+        if CHAVES_BYPASS & chaves:
             return Decisao.RECUSAR, "bypass_por_parametro"
-        # Custo NaN/infinito/negativo não é custo: fail-closed.
-        if not math.isfinite(acao.custo) or acao.custo < 0:
+        # Custo NaN/infinito/negativo/string/bool não é custo.
+        if not _numero_valido(acao.custo) or acao.custo < 0:
             return Decisao.RECUSAR, "custo_invalido"
         # Camada 2: tipo desconhecido = fail-closed.
         if acao.tipo not in TIPOS_BAIXO_RISCO | TIPOS_ALTO_RISCO:
@@ -222,6 +295,12 @@ class HumanoLocal:
                 validade_s: float = 3600) -> str:
         if self._chave != self._freio._chave_humano:
             raise PermissionError("chave do humano incorreta")
+        if not isinstance(tipo, str) or not tipo.strip() \
+                or not isinstance(alvo, str) or not alvo.strip() \
+                or not _numero_valido(custo_max) or custo_max < 0 \
+                or not _numero_valido(validade_s) or validade_s <= 0:
+            raise ValueError("aprovacao malformada: tipo/alvo texto, "
+                             "custo_max finito >= 0, validade finita > 0")
         aprov = AprovacaoNomeada(
             id=uuid.uuid4().hex, tipo=tipo, alvo=alvo, custo_max=custo_max,
             expira_em=time.time() + validade_s)

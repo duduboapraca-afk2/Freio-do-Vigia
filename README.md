@@ -43,7 +43,7 @@ O Freio decide, mas não clica — quem clica é uma mão, e a mão pode ser emp
 ## O que tem neste repositório
 
 - [`freio.py`](freio.py) — protótipo em Python puro, sem dependências: decisão em camadas, bypass por parâmetro rejeitado no protocolo, confirmação indisponível recusa na hora, aprovação nomeada com escopo exato e uso único, stop global que só o humano local desfaz, recibo append-only com hash encadeado sem guardar segredo nem prompt.
-- [`test_freio.py`](test_freio.py) — 13 testes cobrindo cada camada.
+- [`test_freio.py`](test_freio.py) — 21 testes cobrindo cada camada.
 - [`docs/MODELO.md`](docs/MODELO.md) — o modelo em linguagem simples, com checklist de 5 itens pra colar antes de deixar um agente clicar em qualquer coisa.
 - [`docs/MAO_DESKDIVE.md`](docs/MAO_DESKDIVE.md) — o Freio na frente de uma mão emprestada (DeskDive, de terceiros): o que testamos em bancada, o que não provamos e os cuidados antes de usar.
 
